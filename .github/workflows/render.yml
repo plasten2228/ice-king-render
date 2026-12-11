@@ -43,10 +43,10 @@ jobs:
           I_REF: ${{ inputs.ref }}
           I_SHOTS: ${{ inputs.shots }}
           I_PARTS: ${{ inputs.parts }}
-          I_PCT: ${{ needs.plan.outputs.pct }}
-          I_SPP: ${{ needs.plan.outputs.spp }}
-          I_FRAMES: ${{ needs.plan.outputs.frames }}
-          I_ASM: ${{ needs.plan.outputs.assemble }}
+          I_PCT: ${{ inputs.pct }}
+          I_SPP: ${{ inputs.spp }}
+          I_FRAMES: ${{ inputs.frames }}
+          I_ASM: ${{ inputs.assemble }}
           I_TAG: ${{ inputs.tag }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
