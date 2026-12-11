@@ -1,0 +1,47 @@
+# Free open-source TTS (Kokoro-82M, Apache-2.0) on a CPU runner. The text comes base64 in the input; result = artifact.
+name: tts
+# Runs on every push to branch tts-voice: reads tts/request.json {"name","voices","speed"} and tts/text.txt.
+on:
+  push:
+    branches: [tts-voice]
+jobs:
+  tts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq espeak-ng ffmpeg >/dev/null
+      - run: pip install -q kokoro soundfile
+      - uses: actions/checkout@v4
+      - id: rq
+        run: |
+          python3 -c "import json;r=json.load(open('tts/request.json'));print('name='+r['name']);print('voices='+r['voices']);print('speed='+str(r['speed']))" >> "$GITHUB_OUTPUT"
+      - env: { VOICES: "${{ steps.rq.outputs.voices }}", SPEED: "${{ steps.rq.outputs.speed }}" }
+        run: |
+          mkdir out
+          cp tts/text.txt text.txt
+          cat > t.py <<'PY'
+          import os, numpy as np, soundfile as sf
+          from kokoro import KPipeline
+          text = open("text.txt", encoding="utf-8").read()
+          sr = 24000
+          pipes = {}
+          for voice in os.environ["VOICES"].split(","):
+              voice = voice.strip(); lang = "b" if voice.startswith("b") else "a"
+              pipe = pipes.setdefault(lang, KPipeline(lang_code=lang, repo_id="hexgrad/Kokoro-82M"))
+              parts = []
+              for para in text.split("\n"):
+                  para = para.strip()
+                  if not para: continue
+                  if para.startswith("[LAST]") or para.startswith("You see"):
+                      para = para.replace("[LAST]", "").strip(); parts.append(np.zeros(int(sr * 0.45)))
+                  for _, _, audio in pipe(para, voice=voice, speed=float(os.environ["SPEED"])):
+                      parts.append(np.asarray(audio))
+                  parts.append(np.zeros(int(sr * 0.22)))
+              a = np.concatenate(parts); sf.write(f"out/{voice}.wav", a, sr); print(voice, round(len(a) / sr, 2), "s")
+          PY
+          python t.py
+          for f in out/*.wav; do ffmpeg -loglevel error -y -i "$f" -b:a 192k "${f%.wav}.mp3"; done
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ steps.rq.outputs.name }}", path: out/, retention-days: 30 }
