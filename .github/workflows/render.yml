@@ -1,0 +1,123 @@
+# Free CPU render farm: up to 20 GitHub runners at once (public repo = unlimited minutes).
+# The project lives in the private repo plasten2228/ice-king, read with a read-only deploy key (secret ICE_DEPLOY_KEY).
+# Nothing from the project is stored here; frames and videos are kept as workflow artifacts.
+name: render
+on:
+  workflow_dispatch:
+    inputs:
+      ref:    { description: "branch of plasten2228/ice-king", default: "claude/intelligent-johnson-kk2us4" }
+      shots:  { description: "shots, e.g. shot01,shot02 (all = shot01..shot12)", default: "all" }
+      parts:  { description: "runners per shot", default: "8" }
+      pct:    { description: "resolution percent", default: "100" }
+      spp:    { description: "samples", default: "8" }
+      frames: { description: "optional frame list for a test, e.g. 1 or 1-6", default: "" }
+      assemble: { description: "run assemble.py at the end (1/0)", default: "1" }
+
+env:
+  BL_URL: https://download.blender.org/release/Blender5.3/blender-5.3.1-linux-x64.tar.xz
+  ST: kitroot/kit/rick-match/stories/02-ice-king
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: { matrix: "${{ steps.m.outputs.matrix }}" }
+    steps:
+      - id: m
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          s = os.environ["S"]; n = int(os.environ["N"])
+          shots = [f"shot{i:02d}" for i in range(1, 13)] if s.strip() == "all" else [x.strip() for x in s.split(",") if x.strip()]
+          print("matrix=" + json.dumps({"include": [{"shot": sh, "k": k, "n": n} for sh in shots for k in range(n)]}))
+          PY
+        env: { S: "${{ inputs.shots }}", N: "${{ inputs.parts }}" }
+
+  assets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: plasten2228/ice-king, ref: "${{ inputs.ref }}", ssh-key: "${{ secrets.ICE_DEPLOY_KEY }}", path: proj }
+      - id: c
+        uses: actions/cache@v4
+        with: { path: assets, key: "ph-assets-${{ hashFiles('proj/project/kaggle/jobs/assets.py') }}" }
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: |
+          pip install -q requests
+          cd proj && python3 - <<'PY'
+          # same list as the Kaggle ice-assets job, written to ../assets
+          import re, subprocess, os
+          src = open("project/kaggle/jobs/assets.py").read()
+          OUT = os.path.abspath("../assets"); os.makedirs(OUT, exist_ok=True)
+          PH = "kitroot/scripts/polyhaven.py"
+          g = {}
+          for name in ("TEX", "MOD", "HDR"):
+              m = re.search(name + r' = \((.*?)\)\.split\(\)', src, re.S)
+              g[name] = " ".join(re.findall(r'"([^"]*)"', m.group(1))).split()
+          def sh(c): print("$", c, flush=True); subprocess.run(c, shell=True)
+          sh(f"python3 {PH} kit --assets {OUT} --yes 2>&1 | tail -5")
+          sh(f"python3 {PH} get " + " ".join(["tex:" + t for t in g["TEX"]] + ["model:" + m for m in g["MOD"]]) + f" --res 1k --assets {OUT} 2>&1 | tail -5")
+          sh(f"python3 {PH} get " + " ".join("hdri:" + h for h in g["HDR"]) + f" --res 4k --assets {OUT} 2>&1 | tail -3")
+          PY
+          du -sh ../assets; ls ../assets
+
+  render:
+    needs: [plan, assets]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: plasten2228/ice-king, ref: "${{ inputs.ref }}", ssh-key: "${{ secrets.ICE_DEPLOY_KEY }}", path: proj }
+      - uses: actions/cache/restore@v4
+        with: { path: assets, key: "ph-assets-${{ hashFiles('proj/project/kaggle/jobs/assets.py') }}", fail-on-cache-miss: true }
+      - id: bc
+        uses: actions/cache@v4
+        with: { path: blender, key: blender-5.3.1 }
+      - if: steps.bc.outputs.cache-hit != 'true'
+        run: wget -q "$BL_URL" -O b.tar.xz && tar xf b.tar.xz && mv blender-5.3.1-linux-x64 blender && rm b.tar.xz
+      - name: setup
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y libxi6 libxkbcommon0 libsm6 libxrender1 libgl1 libegl1 ffmpeg >/dev/null
+          pip install -q numpy pillow scipy
+          ln -sfn "$GITHUB_WORKSPACE/assets" "proj/kitroot/kit/rick-match/assets"
+          ROLES=$(python3 -c "import re;s=open('proj/project/kaggle/launch.py').read();print(' '.join(re.search(r'ROLES = \"(.*?)\"\.split', s).group(1).split()))")
+          cd "proj/$ST/rig" && python3 -I toonparts.py parts $ROLES 2>&1 | tail -2
+      - name: render ${{ matrix.shot }} part ${{ matrix.k }}/${{ matrix.n }}
+        env: { ICE_PY: python3 }
+        run: |
+          nproc; free -g | head -2
+          OUT="$GITHUB_WORKSPACE/out/${{ matrix.shot }}"; mkdir -p "$OUT"
+          FR=""; [ -n "${{ inputs.frames }}" ] && FR="--frames ${{ inputs.frames }}"
+          ./blender/blender -b -y --factory-startup -P "proj/$ST/${{ matrix.shot }}.py" -- --out "$OUT" --pct ${{ inputs.pct }} --samples ${{ inputs.spp }} --cpu --gpu ${{ matrix.k }} --of ${{ matrix.n }} $FR 2>&1 \
+            | grep --line-buffered -E "CHK|Error|Traceback|DONE|Fra:|frame |shot " | grep -v "Synchroniz" | tail -400
+          ls "$OUT" | wc -l
+      - uses: actions/upload-artifact@v4
+        with: { name: "f-${{ matrix.shot }}-${{ matrix.k }}", path: out, retention-days: 14, compression-level: 0 }
+
+  finish:
+    needs: render
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: plasten2228/ice-king, ref: "${{ inputs.ref }}", ssh-key: "${{ secrets.ICE_DEPLOY_KEY }}", path: proj }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "f-*", path: frames, merge-multiple: true }
+      - run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg fonts-inter >/dev/null || true
+          pip install -q numpy pillow scipy
+          mkdir -p shots
+          for d in frames/shot*; do s=$(basename $d); n=$(ls $d | wc -l); echo "$s frames=$n"
+            st=$(ls $d | head -1 | tr -dc 0-9 | sed 's/^0*//')
+            ffmpeg -v error -y -framerate 24 -start_number ${st:-1} -i $d/f%04d.png -c:v libx264 -crf 12 -preset slow -pix_fmt yuv420p shots/$s.mp4 || true; done
+          ls -la shots
+          if [ "${{ inputs.assemble }}" = "1" ] && [ -z "${{ inputs.frames }}" ]; then
+            A=$(find proj -name assemble.py -path "*02-ice-king*" | head -1); [ -z "$A" ] && A=$(find proj -name assemble.py | head -1)
+            echo "assemble: $A"; (cd "$(dirname $A)" && python3 -I "$(basename $A)" ice_king_gha "$GITHUB_WORKSPACE/shots") 2>&1 | tail -20
+            find proj -name "ice_king_gha*" -exec cp {} shots/ \; || true
+          fi
+      - uses: actions/upload-artifact@v4
+        with: { name: video, path: shots, retention-days: 30 }
