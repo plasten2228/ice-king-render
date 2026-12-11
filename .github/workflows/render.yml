@@ -78,22 +78,24 @@ jobs:
         with: { path: blender, key: blender-5.3.1 }
       - if: steps.bc.outputs.cache-hit != 'true'
         run: wget -q "$BL_URL" -O b.tar.xz && tar xf b.tar.xz && mv blender-5.3.1-linux-x64 blender && rm b.tar.xz
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
       - name: setup
         run: |
           sudo apt-get -qq update && sudo apt-get -qq install -y libxi6 libxkbcommon0 libsm6 libxrender1 libgl1 libegl1 ffmpeg >/dev/null
-          pip install -q numpy pillow scipy
+          python -m pip install -q numpy pillow scipy
           ln -sfn "$GITHUB_WORKSPACE/assets" "proj/kitroot/kit/rick-match/assets"
-          ROLES=$(python3 -c "import re;s=open('proj/project/kaggle/launch.py').read();print(' '.join(re.search(r'ROLES = \"(.*?)\"\.split', s).group(1).split()))")
-          cd "proj/$ST/rig" && python3 -I toonparts.py parts $ROLES 2>&1 | tail -2
+          ROLES=$(python -c "import re;s=open('proj/project/kaggle/launch.py').read();print(' '.join(re.search(r'ROLES = \"(.*?)\"\.split', s).group(1).split()))")
+          cd "proj/$ST/rig" && python -I toonparts.py parts $ROLES 2>&1 | tail -2
       - name: render ${{ matrix.shot }} part ${{ matrix.k }}/${{ matrix.n }}
-        env: { ICE_PY: python3 }
+        env: { ICE_PY: python }
         run: |
           nproc; free -g | head -2
           OUT="$GITHUB_WORKSPACE/out/${{ matrix.shot }}"; mkdir -p "$OUT"
           FR=""; [ -n "${{ inputs.frames }}" ] && FR="--frames ${{ inputs.frames }}"
           ./blender/blender -b -y --factory-startup -P "proj/$ST/${{ matrix.shot }}.py" -- --out "$OUT" --pct ${{ inputs.pct }} --samples ${{ inputs.spp }} --cpu --gpu ${{ matrix.k }} --of ${{ matrix.n }} $FR 2>&1 \
             | grep --line-buffered -E "CHK|Error|Traceback|DONE|Fra:|frame |shot " | grep -v "Synchroniz" | tail -400
-          ls "$OUT" | wc -l
+          n=$(ls "$OUT" | wc -l); echo "frames written: $n"; [ "$n" -gt 0 ] || exit 1
       - uses: actions/upload-artifact@v4
         with: { name: "f-${{ matrix.shot }}-${{ matrix.k }}", path: out, retention-days: 14, compression-level: 0 }
 
@@ -104,11 +106,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { repository: plasten2228/ice-king, ref: "${{ inputs.ref }}", ssh-key: "${{ secrets.ICE_DEPLOY_KEY }}", path: proj }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
       - uses: actions/download-artifact@v4
         with: { pattern: "f-*", path: frames, merge-multiple: true }
       - run: |
           sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg fonts-inter >/dev/null || true
-          pip install -q numpy pillow scipy
+          python -m pip install -q numpy pillow scipy
           mkdir -p shots
           for d in frames/shot*; do s=$(basename $d); n=$(ls $d | wc -l); echo "$s frames=$n"
             st=$(ls $d | head -1 | tr -dc 0-9 | sed 's/^0*//')
@@ -116,7 +120,7 @@ jobs:
           ls -la shots
           if [ "${{ inputs.assemble }}" = "1" ] && [ -z "${{ inputs.frames }}" ]; then
             A=$(find proj -name assemble.py -path "*02-ice-king*" | head -1); [ -z "$A" ] && A=$(find proj -name assemble.py | head -1)
-            echo "assemble: $A"; (cd "$(dirname $A)" && python3 -I "$(basename $A)" ice_king_gha "$GITHUB_WORKSPACE/shots") 2>&1 | tail -20
+            echo "assemble: $A"; (cd "$(dirname $A)" && python -I "$(basename $A)" ice_king_gha "$GITHUB_WORKSPACE/shots") 2>&1 | tail -20
             find proj -name "ice_king_gha*" -exec cp {} shots/ \; || true
           fi
       - uses: actions/upload-artifact@v4
