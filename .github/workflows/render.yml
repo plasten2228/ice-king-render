@@ -3,9 +3,12 @@
 # Nothing from the project is stored here; frames and videos are kept as workflow artifacts.
 name: render
 on:
+  schedule:
+    - cron: '*/20 * * * *'
   workflow_dispatch:
     inputs:
       ref:    { description: "branch of plasten2228/ice-king", default: "claude/intelligent-johnson-kk2us4" }
+      tag:    { description: "release tag for the result (empty = no release)", default: "" }
       shots:  { description: "shots, e.g. shot01,shot02 (all = shot01..shot12)", default: "all" }
       parts:  { description: "runners per shot", default: "8" }
       pct:    { description: "resolution percent", default: "100" }
@@ -20,23 +23,64 @@ env:
 jobs:
   plan:
     runs-on: ubuntu-latest
-    outputs: { matrix: "${{ steps.m.outputs.matrix }}" }
+    permissions: { contents: read }
+    outputs:
+      go: ${{ steps.m.outputs.go }}
+      matrix: ${{ steps.m.outputs.matrix }}
+      ref: ${{ steps.m.outputs.ref }}
+      pct: ${{ steps.m.outputs.pct }}
+      spp: ${{ steps.m.outputs.spp }}
+      frames: ${{ steps.m.outputs.frames }}
+      assemble: ${{ steps.m.outputs.assemble }}
+      tag: ${{ steps.m.outputs.tag }}
     steps:
+      - uses: actions/checkout@v4
+        with: { repository: plasten2228/ice-king, ref: "claude/intelligent-johnson-kk2us4", ssh-key: "${{ secrets.ICE_DEPLOY_KEY }}", path: proj, sparse-checkout: project/render_request.json, sparse-checkout-cone-mode: false }
       - id: m
+        env:
+          EV: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          I_REF: ${{ inputs.ref }}
+          I_SHOTS: ${{ inputs.shots }}
+          I_PARTS: ${{ inputs.parts }}
+          I_PCT: ${{ needs.plan.outputs.pct }}
+          I_SPP: ${{ needs.plan.outputs.spp }}
+          I_FRAMES: ${{ needs.plan.outputs.frames }}
+          I_ASM: ${{ needs.plan.outputs.assemble }}
+          I_TAG: ${{ inputs.tag }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os
-          s = os.environ["S"]; n = int(os.environ["N"])
-          shots = [f"shot{i:02d}" for i in range(1, 13)] if s.strip() == "all" else [x.strip() for x in s.split(",") if x.strip()]
-          print("matrix=" + json.dumps({"include": [{"shot": sh, "k": k, "n": n} for sh in shots for k in range(n)]}))
+          import json, os, subprocess
+          e = os.environ
+          if e["EV"] == "schedule":
+              # the cloud session asks for a render by committing project/render_request.json:
+              # {"id": "ice-v1", "ref": "...", "shots": "all", "parts": 8, "pct": 100, "spp": 8, "frames": "", "assemble": 1}
+              try: r = json.load(open("proj/project/render_request.json"))
+              except Exception: r = None
+              tag = (r or {}).get("id", "")
+              done = bool(tag) and subprocess.run(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts?name=video-{tag}", "-q", ".total_count"], capture_output=True, text=True).stdout.strip() not in ("", "0")
+              busy = subprocess.run(["gh", "run", "list", "-R", os.environ["GITHUB_REPOSITORY"], "-s", "in_progress", "--json", "databaseId", "-q", "length"], capture_output=True, text=True).stdout.strip()
+              go = bool(r) and not done and busy in ("0", "1", "")
+              c = dict(ref=r.get("ref", "claude/intelligent-johnson-kk2us4"), shots=str(r.get("shots", "all")), parts=int(r.get("parts", 8)), pct=int(r.get("pct", 100)),
+                       spp=int(r.get("spp", 8)), frames=str(r.get("frames", "")), assemble=int(r.get("assemble", 1)), tag=tag) if r else {}
+          else:
+              go = True
+              c = dict(ref=e["I_REF"], shots=e["I_SHOTS"], parts=int(e["I_PARTS"]), pct=int(e["I_PCT"]), spp=int(e["I_SPP"]), frames=e["I_FRAMES"], assemble=int(e["I_ASM"]), tag=e["I_TAG"])
+          print("go=" + ("1" if go else "0"))
+          if go:
+              shots = [f"shot{i:02d}" for i in range(1, 13)] if c["shots"].strip() == "all" else [x.strip() for x in c["shots"].split(",") if x.strip()]
+              print("matrix=" + json.dumps({"include": [{"shot": sh, "k": k, "n": c["parts"]} for sh in shots for k in range(c["parts"])]}))
+              for k in ("ref", "pct", "spp", "frames", "assemble", "tag"): print(f"{k}={c[k]}")
           PY
-        env: { S: "${{ inputs.shots }}", N: "${{ inputs.parts }}" }
+          cat "$GITHUB_OUTPUT"
 
   assets:
+    needs: plan
+    if: needs.plan.outputs.go == '1'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { repository: plasten2228/ice-king, ref: "${{ inputs.ref }}", ssh-key: "${{ secrets.ICE_DEPLOY_KEY }}", path: proj }
+        with: { repository: plasten2228/ice-king, ref: "${{ needs.plan.outputs.ref }}", ssh-key: "${{ secrets.ICE_DEPLOY_KEY }}", path: proj }
       - id: c
         uses: actions/cache@v4
         with: { path: assets, key: "ph-assets-${{ hashFiles('proj/project/kaggle/jobs/assets.py') }}" }
@@ -62,6 +106,7 @@ jobs:
 
   render:
     needs: [plan, assets]
+    if: needs.plan.outputs.go == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
@@ -70,7 +115,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
-        with: { repository: plasten2228/ice-king, ref: "${{ inputs.ref }}", ssh-key: "${{ secrets.ICE_DEPLOY_KEY }}", path: proj }
+        with: { repository: plasten2228/ice-king, ref: "${{ needs.plan.outputs.ref }}", ssh-key: "${{ secrets.ICE_DEPLOY_KEY }}", path: proj }
       - uses: actions/cache/restore@v4
         with: { path: assets, key: "ph-assets-${{ hashFiles('proj/project/kaggle/jobs/assets.py') }}", fail-on-cache-miss: true }
       - id: bc
@@ -92,20 +137,20 @@ jobs:
         run: |
           nproc; free -g | head -2
           OUT="$GITHUB_WORKSPACE/out/${{ matrix.shot }}"; mkdir -p "$OUT"
-          FR=""; [ -n "${{ inputs.frames }}" ] && FR="--frames ${{ inputs.frames }}"
-          ./blender/blender -b -y --factory-startup -P "proj/$ST/${{ matrix.shot }}.py" -- --out "$OUT" --pct ${{ inputs.pct }} --samples ${{ inputs.spp }} --cpu --gpu ${{ matrix.k }} --of ${{ matrix.n }} $FR 2>&1 \
+          FR=""; [ -n "${{ needs.plan.outputs.frames }}" ] && FR="--frames ${{ needs.plan.outputs.frames }}"
+          ./blender/blender -b -y --factory-startup -P "proj/$ST/${{ matrix.shot }}.py" -- --out "$OUT" --pct ${{ needs.plan.outputs.pct }} --samples ${{ needs.plan.outputs.spp }} --cpu --gpu ${{ matrix.k }} --of ${{ matrix.n }} $FR 2>&1 \
             | grep --line-buffered -E "CHK|Error|Traceback|DONE|Fra:|frame |shot " | grep -v "Synchroniz" | tail -400
           n=$(ls "$OUT" | wc -l); echo "frames written: $n"; [ "$n" -gt 0 ] || exit 1
       - uses: actions/upload-artifact@v4
         with: { name: "f-${{ matrix.shot }}-${{ matrix.k }}", path: out, retention-days: 14, compression-level: 0 }
 
   finish:
-    needs: render
-    if: always()
+    needs: [plan, render]
+    if: always() && needs.plan.outputs.go == '1'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { repository: plasten2228/ice-king, ref: "${{ inputs.ref }}", ssh-key: "${{ secrets.ICE_DEPLOY_KEY }}", path: proj }
+        with: { repository: plasten2228/ice-king, ref: "${{ needs.plan.outputs.ref }}", ssh-key: "${{ secrets.ICE_DEPLOY_KEY }}", path: proj }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - uses: actions/download-artifact@v4
@@ -118,10 +163,10 @@ jobs:
             st=$(ls $d | head -1 | tr -dc 0-9 | sed 's/^0*//')
             ffmpeg -v error -y -framerate 24 -start_number ${st:-1} -i $d/f%04d.png -c:v libx264 -crf 12 -preset slow -pix_fmt yuv420p shots/$s.mp4 || true; done
           ls -la shots
-          if [ "${{ inputs.assemble }}" = "1" ] && [ -z "${{ inputs.frames }}" ]; then
+          if [ "${{ needs.plan.outputs.assemble }}" = "1" ] && [ -z "${{ needs.plan.outputs.frames }}" ]; then
             A=$(find proj -name assemble.py -path "*02-ice-king*" | head -1); [ -z "$A" ] && A=$(find proj -name assemble.py | head -1)
             echo "assemble: $A"; (cd "$(dirname $A)" && python -I "$(basename $A)" ice_king_gha "$GITHUB_WORKSPACE/shots") 2>&1 | tail -20
             find proj -name "ice_king_gha*" -exec cp {} shots/ \; || true
           fi
       - uses: actions/upload-artifact@v4
-        with: { name: video, path: shots, retention-days: 30 }
+        with: { name: "video-${{ needs.plan.outputs.tag || github.run_id }}", path: shots, retention-days: 30 }
